@@ -57,28 +57,29 @@ flowchart TD
 
     subgraph Processing ["Depth & Stereo Prep Engine"]
         B --> C["Depth Anything V2 (Small-hf)"]
-        C -->|"Depth Map"| D["Strided Percentile Norm + EMA Smoothing"]
-        D -->|"Raw EMA Depth"| G3["Depth Map Visualization"]
+        C -->|"Depth Map"| D["Strided Percentile Norm (2-98%, stride 4) + EMA (α=0.85)"]
+        D -->|"Raw EMA Depth"| G3["Depth Map Visualization (MAGMA / INFERNO / VIRIDIS / GRAY)"]
         D --> P["Non-Linear Pop-Out Curve (γ = 1.12)"]
-        P --> S["Asymmetric Depth Smoothing (Dilation + 15×5 Gauss)"]
+        P --> S["Asymmetric Depth Smoothing (3×3 dilate + 15×5 Gauss + Sobel blend 0.85)"]
         S --> E["Sub-Pixel Parallax & Focal Plane Shift"]
     end
 
     subgraph Compositing ["Single-Format Stereo Compositing"]
-        E -->|"Left / Right Views"| F["cv2.remap (BORDER_REPLICATE)"]
-        F --> G["Anaglyph / SBS Stream"]
+        E -->|"Left / Right Views"| F["cv2.remap (INTER_LINEAR, BORDER_REPLICATE)"]
+        F --> G["Anaglyph (R/C) / Side-by-Side (2×W)"]
     end
 
     subgraph Output ["Final Output"]
         G -->|"bgr24 pipe:0"| H
         G3 -->|"bgr24 pipe:0"| H
-        H --> I["Final 3D MP4 + Telemetry Metrics"]
+        H --> I["Final 3D MP4 (yuv420p, crf 22) + Telemetry Metrics"]
     end
 
     style C fill:#00c2d1,stroke:#333,stroke-width:2px,color:#fff
     style P fill:#9b5de5,stroke:#333,stroke-width:2px,color:#fff
     style S fill:#7b61ff,stroke:#333,stroke-width:2px,color:#fff
     style H fill:#ff6b6b,stroke:#333,stroke-width:2px,color:#fff
+
 ```
 
 ### Key Stereo Enhancements
@@ -92,24 +93,33 @@ flowchart TD
 
 ## 📤 Output Formats
 
-| Format | Output View | Default Stereo Settings | Recommended Hardware / Use Case |
+| Format | Output View | Default Stereo Settings (`app.py`) | Recommended Hardware / Use Case |
 | :--- | :--- | :--- | :--- |
-| **Anaglyph** | Red / Cyan Composite | `parallax=6.0`, `focal=0.45`, `γ=1.12` | Standard screens with classic Red-Cyan 3D glasses |
-| **Side-by-Side (SBS)** | Dual Parallel Stream | `parallax=7.0`, `focal=0.35`, `γ=1.12` | VR Headsets (Meta Quest, Apple Vision Pro, Google Cardboard) |
-| **Depth Map** | Magma / Inferno / Viridis / Grayscale | Raw EMA-smoothed | Spatial debugging, 3D structure visualization |
-
+| **Anaglyph** | Red / Cyan Composite | `parallax=6.0`, `focal=0.45`, `ema=0.85`, `γ=1.12` | Standard screens with classic Red-Cyan 3D glasses |
+| **Side-by-Side (SBS)** | Dual Parallel Stream (`2×W`) | `parallax=7.0`, `focal=0.35`, `ema=0.85`, `γ=1.12` | VR Headsets (Meta Quest, Apple Vision Pro, Google Cardboard) |
+| **Depth Map** | Magma (default) / Inferno / Viridis / Grayscale | Raw EMA (`α=0.85`), no dilation or `γ` curve | Spatial debugging, 3D structure visualization |
 ---
+
 
 ## 📊 Performance Benchmarks
 
-Benchmarked on a **241-frame clip** using the single-format Gradio ZeroGPU pipeline (`Depth Anything V2 Small-hf`, direct `ffmpeg` piping):
+Benchmarked on the single-format Gradio ZeroGPU pipeline (`Depth Anything V2 Small-hf`, direct `ffmpeg` piping) with **`asym_depth_smooth`** and **`γ = 1.12`** enabled:
 
-| Output Format | Frames | Total Time | Throughput | Latency | Peak VRAM | Output Size | Mean \|Parallax\| | Max \|Parallax\| |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Side-by-Side (SBS)** | 241 | 11.72 s | **20.56 FPS** | 48.6 ms/frame | **224.4 MB** | 7.89 MB | 1.27 px | 3.25 px |
-| **Anaglyph 3D** | 241 | 10.38 s | **23.22 FPS** | 43.1 ms/frame | **224.4 MB** | 4.05 MB | 1.06 px | 3.20 px |
+| Output Format | Frames | Total Time | Throughput | Latency | Peak VRAM | Output Size | Mean \|Parallax\| | Max \|Parallax\| | Config (`parallax` / `focal` / `γ`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Side-by-Side (SBS)** | 312 | 28.78 s | **10.84 FPS** | 92.3 ms/frame | **201.0 MB** | 11.12 MB | 1.63 px | 4.20 px | `6.0 px` / `0.30` / `1.12` |
+| **Anaglyph 3D** | 192 | 15.26 s | **12.58 FPS** | 79.5 ms/frame | **201.0 MB** | 3.91 MB | 2.99 px | 5.50 px | `10.0 px` / `0.45` / `1.12` |
 
-> *Configuration note:* Baseline benchmark recorded prior to enabling `asym_depth_smooth` and `γ = 1.12`. Low-to-moderate parallax (`5.0–7.0 px` span) and tuned focal planes (`0.35–0.45`) keep stereo separation comfortable while preventing disocclusion tearing.
+> *Depth distribution:* SBS clip (`mean=0.3322`, `std=0.2724`) · Anaglyph clip (`mean=0.3960`, `std=0.2678`).  
+> *Note on throughput:* Adding `asym_depth_smooth` (morphological dilation + `15×5` Gaussian blur + Sobel edge blend) and `γ = 1.12` shifts stereo warping slightly more toward CPU post-processing compared to raw `cv2.remap`, while keeping peak VRAM at a lightweight **201.0 MB**. Anaglyph runs ~16% faster than SBS since it encodes a single-width frame instead of double-width (`2×W`) video.
+
+### Baseline vs. Enhanced (`asym_depth_smooth` + `γ = 1.12`)
+| Metric | Baseline (Raw `cv2.remap`, 241 frames) | Enhanced (`asym_depth_smooth` + `γ = 1.12`) |
+| :--- | :---: | :---: |
+| **SBS Throughput** | 20.56 FPS (48.6 ms/frame) | 10.84 FPS (92.3 ms/frame) |
+| **Anaglyph Throughput** | 23.22 FPS (43.1 ms/frame) | 12.58 FPS (79.5 ms/frame) |
+| **Peak VRAM** | 224.4 MB | **201.0 MB** |
+| **Disocclusion Holes / Flares** | Visible at depth cliffs | **Eliminated** (smooth micro-stretches) |
 
 ---
 
